@@ -8,6 +8,26 @@ Upload a screenshot and you get:
 - **Instant on-device heuristic checks** (no API key needed): file type/size,
   image dimensions and aspect ratio, resolution, file last-modified time, and
   basic canvas image statistics (sharpness, colour/brightness).
+- **Image forensics (on-device, no API key)**: Error Level Analysis (ELA)
+  heatmap (JPEG recompression difference), EXIF/metadata parsing (device,
+  software, dates — editing-software tags flagged), and QR decoding with UPI
+  payload (`pa`/`pn`/`am`) cross-checked against the AI-extracted fields.
+- **Batch analysis**: queue up to 20 screenshots, analysed sequentially with
+  a results table.
+- **History dashboard**: past checks saved in browser localStorage with
+  thumbnails, stats cards and a risk-score distribution chart.
+- **PDF report export**: print-friendly report (browser "Save as PDF").
+- **Extracted-field cards** with copy buttons for amount/payee/UTR/etc.
+- **Deeper forensics**: clone/copy-move block-matching with overlay boxes,
+  noise-consistency heatmap, colour-palette analysis vs known app brand
+  colours (PhonePe/GPay/Paytm/BHIM), and a combined weighted **Forensics
+  score** with per-signal bars.
+- **Compare mode**: two screenshots side by side with a pixel-diff overlay
+  and similarity %.
+- **Bank statement verification (ground truth)**: upload/paste a statement
+  (CSV/TXT; PDF best-effort) and match the screenshot UTR + amount against
+  real transactions — MATCH / PARTIAL / NO MATCH. Parsed entirely in the
+  browser; includes a sample statement CSV for demos.
 - **Optional AI vision analysis**: when an API key is configured — a **free**
   Gemini or Groq key works, no paid OpenAI key needed (see
   [Free AI options](#free-ai-options-no-openai-key-needed)) — the image is
@@ -31,7 +51,7 @@ Upload a screenshot and you get:
 
 ## Tech stack
 
-- [Next.js](https://nextjs.org/) (App Router) + React — no other dependencies
+- [Next.js](https://nextjs.org/) (App Router) + React + [jsQR](https://github.com/cozmo/jsQR) (QR decoding)
 - One API route: `app/api/analyze/route.js`
 - Deploys as-is on Vercel (or any Node host)
 
@@ -257,6 +277,7 @@ Pick / drop image
 
 - `app/page.js` — UI (upload, preview, results).
 - `lib/heuristics.js` — client-side checks and canvas statistics.
+- `lib/forensics.js` — ELA heatmap, EXIF/metadata parser, QR/UPI decode + cross-check, history storage.
 - `app/api/analyze/route.js` — validation, provider call, response sanitising.
   Model output is clamped/whitelisted before it reaches the browser.
 - Accepted images: PNG, JPEG, WebP, up to 8 MB. Bad files and provider
