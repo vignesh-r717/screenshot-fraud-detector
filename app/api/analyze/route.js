@@ -307,9 +307,16 @@ export async function POST(request) {
     });
   }
 
+  const modelsToTry =
+    providerName === "gemini" && model !== "gemini-3.8-flash"
+      ? [model, "gemini-3.8-flash"]
+      : [model];
   let upstream;
-  try {
-    upstream = await fetch(`${baseUrl}/chat/completions`, {
+  let usedModel = model;
+  for (const tryModel of modelsToTry) {
+    usedModel = tryModel;
+    try {
+      upstream = await fetch(`${baseUrl}/chat/completions`, {
       method: "POST",
       signal: AbortSignal.timeout(45000),
       headers: {
@@ -317,7 +324,7 @@ export async function POST(request) {
         Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
-        model,
+        model: tryModel,
         temperature: 0.1,
         response_format: { type: "json_object" },
         messages: [
@@ -335,7 +342,15 @@ export async function POST(request) {
         ],
       }),
     });
-  } catch {
+    } catch {
+      upstream = null;
+    }
+    if (upstream && upstream.ok) break;
+    if (upstream && upstream.status !== 503 && upstream.status !== 429) break;
+    // Transient overload/rate-limit: brief pause, then try fallback model.
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  if (!upstream) {
     return NextResponse.json(
       { error: `Could not reach the AI provider (${cfg.label}). Check your network${providerName === "openai" ? " and OPENAI_BASE_URL" : ""}, then try again.` },
       { status: 502 }
