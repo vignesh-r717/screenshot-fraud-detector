@@ -84,7 +84,16 @@ function providerSettings(name, cfg) {
 const NO_KEY_MESSAGE =
   "AI analysis is not configured on this deployment. You do not need a paid OpenAI key: get a free Gemini key from Google AI Studio (aistudio.google.com/apikey, no card required) and set GEMINI_API_KEY, or a free Groq key from console.groq.com and set GROQ_API_KEY — in .env.local locally, or in your hosting provider's environment variables — then restart/redeploy. Or run a local model free with Ollama: set AI_PROVIDER=ollama (see README). Heuristic checks in the browser still work without a key. See the README 'Free AI options' section.";
 
-const SYSTEM_PROMPT = `You are an assistant that inspects payment / UPI screenshots (for example Google Pay, PhonePe, Paytm, BHIM, or bank apps in India) for signs of editing or fabrication.
+function systemPrompt() {
+  const today = new Date().toLocaleDateString("en-IN", {
+    timeZone: "Asia/Kolkata",
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  });
+  return `You are an assistant that inspects payment / UPI screenshots (for example Google Pay, PhonePe, Paytm, BHIM, or bank apps in India) for signs of editing or fabrication.
+
+Today's date is ${today} (India). A transaction date on or before today is NOT a future date — never flag a past or current date as a red flag. Only flag a date that is after today.
 
 You cannot prove fraud or authenticity from an image. Report indicators only, be calibrated, and prefer "inconclusive" when the image is blurry, cropped, or lacks enough detail.
 
@@ -121,6 +130,7 @@ Respond with ONLY a JSON object of this exact shape:
 }
 
 Include checks for each area you could assess. Recommended steps should always include verifying the payment in the bank/UPI app and checking the UTR, and not releasing goods/services based on the screenshot alone.`;
+}
 
 function sanitiseResult(raw) {
   const result = raw && typeof raw === "object" ? raw : {};
@@ -238,7 +248,7 @@ export async function POST(request) {
           format: "json",
           options: { temperature: 0.1 },
           messages: [
-            { role: "system", content: SYSTEM_PROMPT },
+            { role: "system", content: systemPrompt() },
             {
               role: "user",
               content:
@@ -311,7 +321,7 @@ export async function POST(request) {
         temperature: 0.1,
         response_format: { type: "json_object" },
         messages: [
-          { role: "system", content: SYSTEM_PROMPT },
+          { role: "system", content: systemPrompt() },
           {
             role: "user",
             content: [
