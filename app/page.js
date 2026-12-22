@@ -518,6 +518,13 @@ export default function Home() {
   return (
     <main className="wrap">
       <header className="hero no-print">
+        <div className="hero-shield" aria-hidden="true">
+          <svg width="40" height="40" viewBox="0 0 24 24" fill="none">
+            <path d="M12 2.5 4.5 5.2v5.6c0 4.9 3.2 8.6 7.5 10.7 4.3-2.1 7.5-5.8 7.5-10.7V5.2L12 2.5Z" fill="url(#shieldGrad)" opacity=".95"/>
+            <path d="m8.6 12.1 2.3 2.3 4.5-4.8" stroke="#fff" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round"/>
+            <defs><linearGradient id="shieldGrad" x1="4" y1="2" x2="20" y2="22"><stop stopColor="#2dd4ee"/><stop offset=".55" stopColor="#5b9bff"/><stop offset="1" stopColor="#8b7cff"/></linearGradient></defs>
+          </svg>
+        </div>
         <span className="badge">Payment / UPI screenshots · AI + image forensics</span>
         {!online && (
           <div>
@@ -526,13 +533,21 @@ export default function Home() {
             </span>
           </div>
         )}
-        <h1>Screenshot Fraud Detector</h1>
+        <h1>Screenshot <span className="grad">Fraud Detector</span></h1>
         <p>
           Upload a payment screenshot someone sent you. Get on-device forensic checks
           (heuristics, Error Level Analysis, EXIF metadata, QR verification) plus,
           when configured, an AI vision analysis of fonts, alignment, logos, UTR
           format, timestamps, and editing artifacts.
         </p>
+        <div className="hero-chips" aria-hidden="true">
+          <span className="hero-chip">🔬 ELA heatmap</span>
+          <span className="hero-chip">🧬 Clone detection</span>
+          <span className="hero-chip">📷 EXIF metadata</span>
+          <span className="hero-chip">🔳 QR cross-check</span>
+          <span className="hero-chip">🏦 Bank statement match</span>
+          <span className="hero-chip">🤖 AI vision score</span>
+        </div>
         <nav className="tabs" aria-label="Sections">
           {tabs.map(([key, label]) => (
             <button
@@ -549,7 +564,7 @@ export default function Home() {
       {tab === "analyze" && (
         <div className="grid">
           <section className="card no-print">
-            <h2>1. Upload the screenshot</h2>
+            <h2><span className="stepnum">1</span> Upload the screenshot</h2>
             <p className="sub">
               Best results: the original full-screen screenshot (Google Pay, PhonePe, Paytm,
               BHIM, or a bank app), not a photo of a screen or a heavily forwarded copy.
@@ -666,7 +681,7 @@ export default function Home() {
               <h2>Screenshot Fraud Detector — Analysis Report</h2>
               <p>Generated {new Date().toLocaleString()} · File: {file?.name || "—"}</p>
             </div>
-            <h2 className="no-print" id="forensics-results">Results</h2>
+            <h2 className="no-print" id="forensics-results"><span className="stepnum">2</span> Results</h2>
             {file && aiError && (
               <div className="notice ai-fallback-banner" role="status">
                 <strong>🔬 AI unavailable — on-device forensics are complete.</strong>
@@ -684,10 +699,15 @@ export default function Home() {
               </div>
             )}
             {!file && (
-              <p className="empty">
-                Upload a screenshot to see instant on-device forensic checks here. Then run
-                AI analysis for a risk score, extracted payment fields, and specific red flags.
-              </p>
+              <div className="empty-state">
+                <div className="big">🛡️</div>
+                <b>Waiting for a screenshot</b>
+                <p>
+                  Upload one on the left to see instant on-device forensic checks here.
+                  Then run AI analysis for a risk score, extracted payment fields, and
+                  specific red flags.
+                </p>
+              </div>
             )}
 
             {file && (
@@ -933,7 +953,7 @@ export default function Home() {
             {aiResult && (
               <>
                 <h3>AI analysis</h3>
-                <div className="scorewrap">
+                <div className={`verdict-banner ${verdictClass(aiResult.verdict)}`}>
                   <ScoreGauge score={aiResult.riskScore} />
                   <div>
                     <div className="verdict">
