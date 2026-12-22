@@ -277,3 +277,15 @@ table.batchtable .filename { word-break: break-all; max-width: 240px; }
 .notice.success { border-left-color: var(--pass); background: rgba(52,201,142,.1); }
 .statementrow { margin: 10px 0 0; word-break: break-all; }
 .statementrow code { white-space: pre-wrap; }
+
+/* ---- AI failure resilience ---- */
+.offline-badge {
+  margin-top: 10px; color: var(--warn); border-color: rgba(245,184,76,.5);
+  background: rgba(245,184,76,.1); font-weight: 650;
+}
+.notice.ai-error strong { display: block; margin-bottom: 4px; }
+.ai-error-hint { color: var(--muted); margin-top: 6px; }
+.notice.ai-fallback-banner {
+  border-left-color: var(--accent); background: rgba(79,140,255,.1);
+}
+.notice.ai-fallback-banner strong { display: block; margin-bottom: 4px; }

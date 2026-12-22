@@ -84,6 +84,99 @@ function providerSettings(name, cfg) {
 const NO_KEY_MESSAGE =
   "AI analysis is not configured on this deployment. You do not need a paid OpenAI key: get a free Gemini key from Google AI Studio (aistudio.google.com/apikey, no card required) and set GEMINI_API_KEY, or a free Groq key from console.groq.com and set GROQ_API_KEY — in .env.local locally, or in your hosting provider's environment variables — then restart/redeploy. Or run a local model free with Ollama: set AI_PROVIDER=ollama (see README). Heuristic checks in the browser still work without a key. See the README 'Free AI options' section.";
 
+// ---- resilient provider calls -------------------------------------------
+// College / office Wi-Fi often blocks or drops API calls, and free tiers
+// throttle. So: retry transient failures with backoff, fall back to a
+// second model where one exists, and always return a classified error
+// ({ error, errorKind, hint, retryable }) the UI can explain in plain
+// English. Provider error bodies are never echoed (they can contain
+// account details) and keys are never logged.
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function errorResponse({ kind, message, hint, retryable = false, status = 502, provider = null, attempts = null }) {
+  return NextResponse.json(
+    { error: message, errorKind: kind, hint, retryable, provider, attempts },
+    { status }
+  );
+}
+
+const FORENSICS_HINT =
+  "Good news: the on-device forensic checks (ELA, clone, noise, EXIF, QR and the combined forensics score) run entirely in your browser and still work — use those results below.";
+
+function classifyFetchError(err, cfg, providerName) {
+  const code = err?.cause?.code || err?.code || "";
+  if (err?.name === "TimeoutError" || err?.name === "AbortError") {
+    return {
+      kind: "timeout",
+      retryable: true,
+      message: `The AI provider (${cfg.label}) took too long to respond and the request timed out.`,
+      hint: `This usually means a slow or unstable connection, or the provider is busy. Wait a few seconds and retry — on college Wi-Fi, switching to a mobile hotspot often fixes it. ${FORENSICS_HINT}`,
+    };
+  }
+  return {
+    kind: "network",
+    retryable: true,
+    message: `Could not reach the AI provider (${cfg.label})${code ? ` (${code})` : ""}.`,
+    hint: `Your network may be blocking the AI service — college/office Wi-Fi commonly blocks API calls. Try a mobile hotspot or a different network, then retry.${providerName === "openai" ? " Also check OPENAI_BASE_URL if you set one." : ""} ${FORENSICS_HINT}`,
+  };
+}
+
+function classifyHttpError(status, cfg, providerName, model) {
+  const consoleName =
+    providerName === "gemini"
+      ? "Google AI Studio"
+      : providerName === "groq"
+        ? "the Groq console"
+        : "your provider dashboard";
+  if (status === 401 || status === 403) {
+    return {
+      kind: "invalid_key",
+      retryable: false,
+      message: `The AI provider (${cfg.label}) rejected the API key (HTTP ${status}).`,
+      hint: `The key in ${cfg.keyEnv} is invalid, revoked, or not allowed to use this model. Create a fresh key in ${consoleName}, put it in .env.local (never commit it), and restart the app. Retrying with the same key will not help. ${FORENSICS_HINT}`,
+    };
+  }
+  if (status === 429) {
+    return {
+      kind: "quota",
+      retryable: true,
+      message: `AI provider (${cfg.label}) rate limit / quota reached (HTTP 429).`,
+      hint: `Free tiers have per-minute and per-day limits. Wait a minute and retry; if it keeps happening, check today's usage in ${consoleName}. ${FORENSICS_HINT}`,
+    };
+  }
+  if (status === 404) {
+    return {
+      kind: "model_not_found",
+      retryable: false,
+      message: `The AI model "${model}" was not found at ${cfg.label} (HTTP 404).`,
+      hint: `Free-tier model names change often. Check the current vision model name in ${consoleName} and set it via AI_MODEL or ${cfg.modelEnv} in .env.local, then restart. ${FORENSICS_HINT}`,
+    };
+  }
+  if (status === 400) {
+    return {
+      kind: "bad_request",
+      retryable: false,
+      message: `The AI provider (${cfg.label}) rejected the request (HTTP 400).`,
+      hint: `This is usually an invalid API key or a model name your account cannot use ("${model}"). Verify ${cfg.keyEnv} and the model (AI_MODEL / ${cfg.modelEnv}) in ${consoleName}, then restart. ${FORENSICS_HINT}`,
+    };
+  }
+  if (status >= 500) {
+    return {
+      kind: "provider_overload",
+      retryable: true,
+      message: `The AI provider (${cfg.label}) is overloaded or having trouble (HTTP ${status}).`,
+      hint: `This is on the provider's side, not your network or key. Wait a few seconds and retry. ${FORENSICS_HINT}`,
+    };
+  }
+  return {
+    kind: "provider_error",
+    retryable: false,
+    message: `AI provider (${cfg.label}) returned an error (HTTP ${status}).`,
+    hint: `Check that ${cfg.keyEnv} is valid and "${model}" is a vision-capable model your account can use in ${consoleName}. ${FORENSICS_HINT}`,
+  };
+}
+
 function systemPrompt() {
   const today = new Date().toLocaleDateString("en-IN", {
     timeZone: "Asia/Kolkata",
@@ -258,33 +351,40 @@ export async function POST(request) {
           ],
         }),
       });
-    } catch {
-      return NextResponse.json(
-        {
-          error: `Could not reach Ollama at ${baseUrl}. Is Ollama installed and running (\`ollama serve\`) on this machine/server, and is OLLAMA_BASE_URL correct? Note Ollama cannot run inside Vercel serverless — run this app on the same machine/VPS as Ollama.`,
-        },
-        { status: 502 }
-      );
+    } catch (err) {
+      const timedOut = err?.name === "TimeoutError" || err?.name === "AbortError";
+      return errorResponse({
+        kind: timedOut ? "timeout" : "network",
+        retryable: true,
+        provider: providerName,
+        message: timedOut
+          ? `Ollama at ${baseUrl} did not finish in time. Local models can be slow on the first run while they load into memory.`
+          : `Could not reach Ollama at ${baseUrl}.`,
+        hint: `Is Ollama installed and running (\`ollama serve\`) on this machine/server, and is OLLAMA_BASE_URL correct? Note Ollama cannot run inside Vercel serverless — run this app on the same machine/VPS as Ollama. ${FORENSICS_HINT}`,
+      });
     }
     if (ollamaRes.status === 404) {
-      return NextResponse.json(
-        {
-          error: `Ollama model "${model}" was not found. Pull it first with \`ollama pull ${model}\`, or set OLLAMA_MODEL / AI_MODEL to a vision model you have already pulled (check with \`ollama list\`).`,
-        },
-        { status: 502 }
-      );
+      return errorResponse({
+        kind: "model_not_found",
+        provider: providerName,
+        message: `Ollama model "${model}" was not found.`,
+        hint: `Pull it first with \`ollama pull ${model}\`, or set OLLAMA_MODEL / AI_MODEL to a vision model you have already pulled (check with \`ollama list\`). ${FORENSICS_HINT}`,
+      });
     }
     if (!ollamaRes.ok) {
-      return NextResponse.json(
-        { error: `Ollama returned an error (HTTP ${ollamaRes.status}). Check that "${model}" is a vision-capable model and that Ollama has enough RAM/VRAM for it.` },
-        { status: 502 }
-      );
+      return errorResponse({
+        kind: "provider_error",
+        retryable: ollamaRes.status >= 500,
+        provider: providerName,
+        message: `Ollama returned an error (HTTP ${ollamaRes.status}).`,
+        hint: `Check that "${model}" is a vision-capable model and that Ollama has enough RAM/VRAM for it. ${FORENSICS_HINT}`,
+      });
     }
     let ollamaPayload;
     try {
       ollamaPayload = await ollamaRes.json();
     } catch {
-      return NextResponse.json({ error: "Ollama returned an unreadable response." }, { status: 502 });
+      return errorResponse({ kind: "bad_response", retryable: true, provider: providerName, message: "Ollama returned an unreadable response.", hint: `Retry once; if it repeats, try a stronger vision model via OLLAMA_MODEL. ${FORENSICS_HINT}` });
     }
     let ollamaParsed;
     try {
@@ -294,10 +394,13 @@ export async function POST(request) {
         .replace(/\s*```$/, "");
       ollamaParsed = JSON.parse(text);
     } catch {
-      return NextResponse.json(
-        { error: `Ollama model "${model}" did not return valid JSON. Try a stronger vision model via OLLAMA_MODEL (for example qwen3-vl:8b-instruct).` },
-        { status: 502 }
-      );
+      return errorResponse({
+        kind: "bad_response",
+        retryable: true,
+        provider: providerName,
+        message: `Ollama model "${model}" did not return valid JSON.`,
+        hint: `Retry once, or try a stronger vision model via OLLAMA_MODEL (for example qwen3-vl:8b-instruct). ${FORENSICS_HINT}`,
+      });
     }
     return NextResponse.json({
       aiConfigured: true,
@@ -307,96 +410,124 @@ export async function POST(request) {
     });
   }
 
-  const modelsToTry =
-    providerName === "gemini" && model !== "gemini-3.8-flash"
-      ? [model, "gemini-3.8-flash"]
-      : [model];
-  let upstream;
-  let usedModel = model;
-  for (const tryModel of modelsToTry) {
-    usedModel = tryModel;
+  // Attempt plan (max 3 fetches, 20s each, inside the 60s budget):
+  //   1. primary model
+  //   2. fallback model if one exists (Gemini), else primary again
+  //   3. primary again
+  // Only transient failures retry: network drop, timeout, 429 quota,
+  // 5xx overload, unreadable/invalid-JSON response. A rejected key or
+  // unknown model fails fast — retrying cannot fix those.
+  const fallbackModel =
+    providerName === "gemini" && model !== "gemini-3.8-flash" ? "gemini-3.8-flash" : null;
+  const attemptModels = [model, fallbackModel || model, model];
+  const backoffMs = [0, 1000, 2500]; // before attempts 2 and 3 (+ jitter)
+  let lastError = null;
+  let attemptsMade = 0;
+
+  for (let attempt = 0; attempt < attemptModels.length; attempt += 1) {
+    const tryModel = attemptModels[attempt];
+    if (attempt > 0) {
+      const retryAfter = lastError?.retryAfterMs || 0;
+      await sleep(Math.max(backoffMs[attempt], retryAfter) + Math.random() * 400);
+    }
+    attemptsMade = attempt + 1;
+
+    let upstream;
     try {
       upstream = await fetch(`${baseUrl}/chat/completions`, {
-      method: "POST",
-      signal: AbortSignal.timeout(45000),
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: tryModel,
-        temperature: 0.1,
-        response_format: { type: "json_object" },
-        messages: [
-          { role: "system", content: systemPrompt() },
-          {
-            role: "user",
-            content: [
-              {
-                type: "text",
-                text: "Inspect this payment / UPI screenshot for signs of editing or fabrication and respond with the JSON object described.",
-              },
-              { type: "image_url", image_url: { url: dataUrl } },
-            ],
-          },
-        ],
-      }),
-    });
-    } catch {
-      upstream = null;
+        method: "POST",
+        signal: AbortSignal.timeout(20000),
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: tryModel,
+          temperature: 0.1,
+          response_format: { type: "json_object" },
+          messages: [
+            { role: "system", content: systemPrompt() },
+            {
+              role: "user",
+              content: [
+                {
+                  type: "text",
+                  text: "Inspect this payment / UPI screenshot for signs of editing or fabrication and respond with the JSON object described.",
+                },
+                { type: "image_url", image_url: { url: dataUrl } },
+              ],
+            },
+          ],
+        }),
+      });
+    } catch (err) {
+      // Network unreachable / DNS / connection reset / timeout.
+      lastError = classifyFetchError(err, cfg, providerName);
+      continue;
     }
-    if (upstream && upstream.ok) break;
-    if (upstream && upstream.status !== 503 && upstream.status !== 429) break;
-    // Transient overload/rate-limit: brief pause, then try fallback model.
-    await new Promise((r) => setTimeout(r, 1500));
-  }
-  if (!upstream) {
-    return NextResponse.json(
-      { error: `Could not reach the AI provider (${cfg.label}). Check your network${providerName === "openai" ? " and OPENAI_BASE_URL" : ""}, then try again.` },
-      { status: 502 }
-    );
+
+    if (!upstream.ok) {
+      // Do not echo provider error bodies; they can contain account details.
+      lastError = classifyHttpError(upstream.status, cfg, providerName, tryModel);
+      const retryAfterSec = Number(upstream.headers.get("retry-after"));
+      if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+        lastError.retryAfterMs = Math.min(retryAfterSec * 1000, 5000);
+      }
+      // A fallback model may succeed where the primary is quota-limited
+      // or missing; other non-retryable errors fail fast.
+      const tryFallback =
+        fallbackModel && tryModel !== fallbackModel && lastError.kind === "model_not_found";
+      if (!lastError.retryable && !tryFallback) break;
+      if (lastError.kind === "model_not_found" && tryModel === fallbackModel) break;
+      continue;
+    }
+
+    let payload;
+    try {
+      payload = await upstream.json();
+    } catch {
+      lastError = {
+        kind: "bad_response",
+        retryable: true,
+        message: `The AI provider (${cfg.label}) returned an unreadable response.`,
+        hint: `This is usually a dropped connection mid-response. Retry — a mobile hotspot helps if college Wi-Fi keeps cutting out. ${FORENSICS_HINT}`,
+      };
+      continue;
+    }
+
+    let parsed;
+    try {
+      // Some providers wrap JSON in code fences despite JSON mode; strip them.
+      const content = payload?.choices?.[0]?.message?.content;
+      const text = String(content || "").trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+      parsed = JSON.parse(text);
+    } catch {
+      lastError = {
+        kind: "bad_response",
+        retryable: true,
+        message: `The AI model ("${tryModel}") did not return valid JSON.`,
+        hint: `Retry once; if it repeats, use a different model (AI_MODEL / ${cfg.modelEnv}). ${FORENSICS_HINT}`,
+      };
+      continue;
+    }
+
+    return NextResponse.json({
+      aiConfigured: true,
+      provider: providerName,
+      model: tryModel,
+      attempts: attemptsMade,
+      result: sanitiseResult(parsed),
+    });
   }
 
-  if (!upstream.ok) {
-    // Do not echo provider error bodies verbatim; they can contain account details.
-    return NextResponse.json(
-      {
-        error:
-          upstream.status === 429
-            ? `AI provider (${cfg.label}) rate limit reached (HTTP 429). Free tiers have per-minute/per-day limits — wait a bit and try again, or check your current limits in ${providerName === "gemini" ? "Google AI Studio" : providerName === "groq" ? "the Groq console" : "your provider dashboard"}.`
-            : `AI provider (${cfg.label}) returned an error (HTTP ${upstream.status}). Check that ${cfg.keyEnv} is valid and the model ("${model}", set via AI_MODEL or ${cfg.modelEnv}) is a vision-capable model your account/tier can use — free-tier model availability changes, so verify the current model name in ${providerName === "gemini" ? "Google AI Studio" : providerName === "groq" ? "the Groq console" : "your provider dashboard"}.`,
-      },
-      { status: 502 }
-    );
-  }
-
-  let payload;
-  try {
-    payload = await upstream.json();
-  } catch {
-    return NextResponse.json(
-      { error: "AI provider returned an unreadable response." },
-      { status: 502 }
-    );
-  }
-
-  const content = payload?.choices?.[0]?.message?.content;
-  let parsed;
-  try {
-    // Some providers wrap JSON in code fences despite JSON mode; strip them.
-    const text = String(content || "").trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
-    parsed = JSON.parse(text);
-  } catch {
-    return NextResponse.json(
-      { error: `AI model did not return valid JSON. Try again, or use a different model (AI_MODEL / ${cfg.modelEnv}).` },
-      { status: 502 }
-    );
-  }
-
-  return NextResponse.json({
-    aiConfigured: true,
+  const failure = lastError || classifyFetchError(new Error("unreachable"), cfg, providerName);
+  return errorResponse({
+    ...failure,
     provider: providerName,
-    model,
-    result: sanitiseResult(parsed),
+    attempts: attemptsMade,
+    message:
+      attemptsMade > 1
+        ? `${failure.message} (Tried ${attemptsMade} times${fallbackModel ? ", including a fallback model" : ""}.)`
+        : failure.message,
   });
 }

@@ -128,12 +128,58 @@ function loadImage(file) {
   });
 }
 
+const AI_ERROR_TITLES = {
+  network: "🌐 Could not reach the AI service",
+  timeout: "⏱️ AI service timed out",
+  invalid_key: "🔑 API key rejected",
+  quota: "🚦 AI rate limit / quota reached",
+  provider_overload: "🛠️ AI provider overloaded",
+  model_not_found: "🤖 AI model not found",
+  bad_request: "⚠️ AI request rejected",
+  bad_response: "📭 AI returned an unreadable reply",
+  offline: "📴 You are offline",
+  provider_error: "⚠️ AI analysis failed",
+};
+
 async function callAi(file) {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    const err = new Error("This device is offline, so AI analysis cannot run right now.");
+    err.kind = "offline";
+    err.hint =
+      "Reconnect (mobile hotspot works well if college Wi-Fi is blocking things) and retry. The on-device forensic checks below still work fully offline.";
+    err.retryable = true;
+    throw err;
+  }
   const body = new FormData();
   body.append("file", file);
-  const res = await fetch("/api/analyze", { method: "POST", body });
+  let res;
+  try {
+    res = await fetch("/api/analyze", {
+      method: "POST",
+      body,
+      signal: AbortSignal.timeout(75000), // server retries internally; give it time
+    });
+  } catch (e) {
+    const timedOut = e?.name === "TimeoutError" || e?.name === "AbortError";
+    const err = new Error(
+      timedOut
+        ? "AI analysis took too long and timed out."
+        : "Could not reach the analysis service on this device/server."
+    );
+    err.kind = timedOut ? "timeout" : "network";
+    err.hint =
+      "Check your connection — college/office Wi-Fi often blocks AI API calls, so try a mobile hotspot — then retry. The on-device forensic checks below still work.";
+    err.retryable = true;
+    throw err;
+  }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || "Analysis failed. Please try again.");
+  if (!res.ok) {
+    const err = new Error(data.error || "Analysis failed. Please try again.");
+    err.kind = data.errorKind || "provider_error";
+    err.hint = data.hint || null;
+    err.retryable = Boolean(data.retryable);
+    throw err;
+  }
   return data;
 }
 
@@ -155,6 +201,8 @@ export default function Home() {
   const [aiResult, setAiResult] = useState(null);
   const [notice, setNotice] = useState(null);
   const [error, setError] = useState(null);
+  const [aiError, setAiError] = useState(null); // {kind,message,hint,retryable}
+  const [online, setOnline] = useState(true);
   const [history, setHistory] = useState([]);
   const [historyView, setHistoryView] = useState(null);
   const [batch, setBatch] = useState([]);
@@ -170,11 +218,20 @@ export default function Home() {
   const [statementInfo, setStatementInfo] = useState(null);
 
   useEffect(() => {
+    setOnline(navigator.onLine);
+    const goOnline = () => setOnline(true);
+    const goOffline = () => setOnline(false);
+    window.addEventListener("online", goOnline);
+    window.addEventListener("offline", goOffline);
     fetch("/api/analyze")
       .then((res) => res.json())
       .then((data) => setAiConfigured(Boolean(data.aiConfigured)))
       .catch(() => setAiConfigured(false));
     setHistory(loadHistory());
+    return () => {
+      window.removeEventListener("online", goOnline);
+      window.removeEventListener("offline", goOffline);
+    };
   }, []);
 
   useEffect(() => () => previewUrl && URL.revokeObjectURL(previewUrl), [previewUrl]);
@@ -269,6 +326,7 @@ export default function Home() {
     setNoise(null);
     setStatementResult(null);
     setAiResult(null);
+    setAiError(null);
     setNotice(null);
     setError(null);
     if (inputRef.current) inputRef.current.value = "";
@@ -276,6 +334,7 @@ export default function Home() {
 
   const acceptFile = useCallback(async (candidate) => {
     setError(null);
+    setAiError(null);
     setNotice(null);
     setAiResult(null);
     setEla(null);
@@ -324,6 +383,7 @@ export default function Home() {
     if (!file) return;
     setAnalysing(true);
     setError(null);
+    setAiError(null);
     setNotice(null);
     setAiResult(null);
     try {
@@ -353,7 +413,12 @@ export default function Home() {
         /* history is best-effort */
       }
     } catch (e) {
-      setError(e.message || "Could not reach the analysis service. Check your connection and try again.");
+      setAiError({
+        kind: e.kind || "provider_error",
+        message: e.message || "Could not reach the analysis service. Check your connection and try again.",
+        hint: e.hint || null,
+        retryable: e.retryable !== false,
+      });
     } finally {
       setAnalysing(false);
     }
@@ -411,7 +476,11 @@ export default function Home() {
         }
         URL.revokeObjectURL(url);
       } catch (e) {
-        items[i] = { ...items[i], status: "error", error: e.message };
+        items[i] = {
+          ...items[i],
+          status: "error",
+          error: e.hint ? `${e.message} ${e.hint}` : e.message,
+        };
       }
       setBatch([...items]);
     }
@@ -450,6 +519,13 @@ export default function Home() {
     <main className="wrap">
       <header className="hero no-print">
         <span className="badge">Payment / UPI screenshots · AI + image forensics</span>
+        {!online && (
+          <div>
+            <span className="badge offline-badge">
+              📴 Offline — AI analysis unavailable, on-device forensics still work
+            </span>
+          </div>
+        )}
         <h1>Screenshot Fraud Detector</h1>
         <p>
           Upload a payment screenshot someone sent you. Get on-device forensic checks
@@ -525,8 +601,10 @@ export default function Home() {
                 <button className="btn-primary" onClick={analyse} disabled={analysing}>
                   {analysing ? (
                     <>
-                      <span className="spinner" /> Analysing…
+                      <span className="spinner" /> Analysing… (auto-retries if the network drops)
                     </>
+                  ) : aiError ? (
+                    "↻ Retry AI analysis"
                   ) : (
                     "2. Run AI analysis"
                   )}
@@ -554,6 +632,26 @@ export default function Home() {
             )}
             {notice && <div className="notice">{notice}</div>}
             {error && <div className="notice error">{error}</div>}
+            {aiError && (
+              <div className="notice error ai-error" role="alert">
+                <strong>{AI_ERROR_TITLES[aiError.kind] || AI_ERROR_TITLES.provider_error}</strong>
+                <div>{aiError.message}</div>
+                {aiError.hint && <div className="ai-error-hint">{aiError.hint}</div>}
+                <div className="row no-print">
+                  <button className="btn-primary" onClick={analyse} disabled={analysing || !online}>
+                    {analysing ? "Retrying…" : !online ? "📴 Offline — reconnect to retry" : "↻ Retry AI analysis"}
+                  </button>
+                  <button
+                    className="btn-ghost"
+                    onClick={() =>
+                      document.getElementById("forensics-results")?.scrollIntoView({ behavior: "smooth" })
+                    }
+                  >
+                    View on-device forensics ↓
+                  </button>
+                </div>
+              </div>
+            )}
 
             <p className="sub" style={{ marginTop: 16 }}>
               🔒 Privacy: your image is processed in memory only and is not stored on the
@@ -568,7 +666,23 @@ export default function Home() {
               <h2>Screenshot Fraud Detector — Analysis Report</h2>
               <p>Generated {new Date().toLocaleString()} · File: {file?.name || "—"}</p>
             </div>
-            <h2 className="no-print">Results</h2>
+            <h2 className="no-print" id="forensics-results">Results</h2>
+            {file && aiError && (
+              <div className="notice ai-fallback-banner" role="status">
+                <strong>🔬 AI unavailable — on-device forensics are complete.</strong>
+                <div>
+                  {forensicsScore
+                    ? `Combined forensics score: ${forensicsScore.score}/100 (ELA, clone, noise, metadata, QR — computed in your browser, no internet needed). `
+                    : "ELA, clone, noise, EXIF and QR checks below were computed in your browser, no internet needed. "}
+                  For a demo this is the full forensic lab; retry AI when the network cooperates.
+                </div>
+                <div className="row no-print">
+                  <button className="btn-ghost" onClick={analyse} disabled={analysing || !online}>
+                    {analysing ? "Retrying AI…" : !online ? "📴 Offline" : "↻ Retry AI analysis"}
+                  </button>
+                </div>
+              </div>
+            )}
             {!file && (
               <p className="empty">
                 Upload a screenshot to see instant on-device forensic checks here. Then run
